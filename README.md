@@ -18,6 +18,18 @@ pwsh -NoProfile -File ./Build-CyberDeck.ps1 -Test
 
 The command runs core and selected application tests, builds an optimized executable and writes a fresh folder, portable ZIP and SHA-256 file under dist. Omit -Test for a build only. Use -Offline with a populated Cargo cache. The Cargo target retains its upstream internal name. Launch **CyberDeck.exe** from the generated folder, or extract the entire ZIP first. Settings reside under %LOCALAPPDATA%\CyberDeck\RustPreview.
 
+## Prepare a Windows installer for testing
+
+Build the portable output first. Keep its folder and matching ZIP together. With the WiX 5.0.2 command-line tool, pass the actual paths to the generated directory and wix.exe.
+
+~~~powershell
+pwsh -NoProfile -File ./Package-CyberDeck.ps1 -PortableDirectory $portableDirectory -Wix $wixExe
+~~~
+
+The script builds a per-user MSI with a CyberDeck Start menu shortcut and writes a SHA-256 manifest. It checks the product name, version, installation scope, absence of custom actions and services, and all five payload hashes against the portable directory and ZIP. Matching hashes establish consistency across these local files. They do not authenticate a publisher.
+
+This unsigned installer is for disposable Windows VM testing only. Snapshot the guest first. Test install, launching, repair, upgrade and uninstall, then revert the guest. The packaging script never installs the MSI.
+
 ## Navigate
 
 | Action | Shortcut |

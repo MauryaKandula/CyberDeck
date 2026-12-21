@@ -1,0 +1,51 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="CyberDeck Preview"
+    Manufacturer="CyberDeck"
+    Version="1.3.2"
+    UpgradeCode="E94EE85A-121F-4BBC-8F87-1C3C54D324EC"
+    Scope="perUser"
+    Compressed="yes">
+    <SummaryInformation Description="CyberDeck Preview 1.3.2 for Windows x64" />
+    <MajorUpgrade DowngradeErrorMessage="A newer CyberDeck version is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="CyberDeck Preview" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="STARTMENUDIR" Name="CyberDeck Preview" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ApplicationFiles" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="*">
+        <File Id="CyberDeckExe" Source="$(var.Payload)/CyberDeck.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="Notice0" Guid="*">
+        <File Id="License0" Source="$(var.Payload)/UPSTREAM-LICENSE.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="Notice1" Guid="*">
+        <File Id="License1" Source="$(var.Payload)/DEPENDENCIES.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="Notice2" Guid="*">
+        <File Id="License2" Source="$(var.Payload)/README.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="Notice3" Guid="*">
+        <File Id="License3" Source="$(var.Payload)/LICENSE.txt" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="StartMenuShortcut" Directory="STARTMENUDIR">
+      <Component Id="CyberDeckStartShortcut" Guid="*">
+        <Shortcut Id="CyberDeckShortcut" Name="CyberDeck" Target="[INSTALLFOLDER]CyberDeck.exe" WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="RemoveStartMenuFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\CyberDeck\RustPreview" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="CyberDeck" Level="1">
+      <ComponentGroupRef Id="ApplicationFiles" />
+      <ComponentGroupRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>
