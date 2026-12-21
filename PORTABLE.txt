@@ -1,0 +1,25 @@
+CyberDeck Rust Preview | Windows x64 | local evaluation only
+
+Based on RustyFiles 1.3.2, commit 2916fe123fb08b455ebc0698363e7d6c8fc4a197.
+An independent build. No affiliation with the original project is implied.
+Preserve the original MIT license, contributor license and notices.
+
+Extract the whole portable ZIP and double-click CyberDeck.exe.
+Open drives from the sidebar or press Ctrl+L, enter a path and press Enter.
+Alt+Up opens the parent. Alt+Left and Alt+Right move through history.
+An optional folder argument sets the starting location only. Windows access
+permissions still apply. Use disposable copies to evaluate file operations.
+Avoid testing on personal files or enabling system integrations.
+Operations in this upstream engine may modify, replace or delete files.
+Use a disposable guest for destructive, clipboard, shell and installer tests.
+
+Normal launches keep data under %LOCALAPPDATA%\CyberDeck\RustPreview.
+The main application starts without the stock updater or resident shell.
+Do not use the upstream installer or enable system services in this build.
+Some settings, helper programs and add-ons are unavailable. Integration and
+lifecycle testing remain open. Do not redistribute or set as default.
+
+Close all windows after transfers finish. Return to Explorer. Keep profiles,
+originals and job records until you have independently verified your files.
+The portable package needs no uninstall. Revert the guest after MSI tests.
+
