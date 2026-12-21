@@ -2022,6 +2022,15 @@ pub fn show_in_folder_from(from: AnyWindowHandle, file: &Path, cx: &mut App) {
     route_ipc(format!("{SELECT_TAB_PREFIX}{}", file.display()), cx);
 }
 
+// The search box is shared by tabs. Recursive results own their query in
+// history, while ordinary folders keep the live name filter in their view.
+fn view_query<'a>(location: &'a Location, filter: &'a str) -> &'a str {
+    match location {
+        Location::Search { query, .. } => query,
+        _ => filter,
+    }
+}
+
 /// Puts a search at the front of the remembered ones (once, whatever its case; ten are kept).
 fn remember_search(history: &mut Vec<String>, q: &str) {
     let q = q.trim();
@@ -2109,6 +2118,18 @@ mod tc_key_tests {
 
 #[cfg(test)]
 mod search_history_tests {
+    #[test]
+    fn back_forward_and_tab_switches_use_the_destination_query() {
+        use super::{Location, view_query};
+        let root = std::path::PathBuf::from("Downloads");
+        let folder = Location::Path(root.clone());
+        let results = Location::Search { root, query: "station".into() };
+        assert_eq!(view_query(&results, ""), "station");
+        assert_eq!(view_query(&folder, ""), "");
+        assert_eq!(view_query(&results, "old filter"), "station");
+        assert_eq!(view_query(&folder, "*.png"), "*.png");
+    }
+
     use super::search_history_step;
 
     #[test]
@@ -3623,8 +3644,7 @@ impl Workspace {
                 }
             }
         }
-        let q = self.active_tab().read(cx).filter.query.clone();
-        self.search.update(cx, |s, cx| s.set_value(q, window, cx));
+        self.sync_view_query(window, cx);
         self.finish_address_edit();
         self.focus_active(window, cx);
         cx.notify();
@@ -4893,10 +4913,25 @@ impl Workspace {
         self.clear_suggestions();
     }
 
+    fn sync_view_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.active_tab().read(cx);
+        let query = view_query(view.location(), &view.filter.query);
+        if self.search.read(cx).value().as_ref() != query {
+            let query = query.to_owned();
+            // InputState::set_value suppresses Change, so restoring a recursive
+            // search never applies a second name filter to its results.
+            self.search.update(cx, |s, cx| s.set_value(query, window, cx));
+        }
+    }
+
     fn nav_history(&mut self, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut FolderView, &mut Context<FolderView>)) {
         let before = self.active_tab().read(cx).location().clone();
         self.with_tab(cx, f);
-        if self.editing_address && *self.active_tab().read(cx).location() != before {
+        if *self.active_tab().read(cx).location() == before {
+            return;
+        }
+        self.sync_view_query(window, cx);
+        if self.editing_address {
             self.finish_address_edit();
             self.focus_active(window, cx);
             cx.notify();
@@ -7009,7 +7044,7 @@ impl Workspace {
         let live_query = self.search.read(cx).value().to_string();
         let active_query: Option<String> = match &loc {
             Location::Search { query, .. } => Some(query.clone()),
-            _ => (!live_query.is_empty()).then_some(live_query),
+            _ => (!tab.filter.query.is_empty() && !live_query.is_empty()).then_some(live_query),
         };
 
         let suggestions = if self.search_mode { self.render_search_history(p, cx) } else { self.render_suggestions(p, cx) };
