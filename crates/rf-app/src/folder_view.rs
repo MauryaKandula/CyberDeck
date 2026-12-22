@@ -10257,10 +10257,18 @@ impl FolderView {
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .child(Self::held_text(
-                            if search_mode { self.parent_of(ei).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default() } else { icons::type_label(e) },
-                            cx,
-                        ))
+                        .child(if search_mode {
+                            // Long results usually share a root. Keep the containing folder visible
+                            // and let the text renderer fit it using the current font and column width.
+                            let path: SharedString = self.parent_of(ei).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default().into();
+                            Self::held_text(path.clone(), cx)
+                                .text_ellipsis_start()
+                                .id(("search-location", vi))
+                                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(path.clone()).build(w, cx))
+                                .into_any_element()
+                        } else {
+                            Self::held_text(icons::type_label(e), cx).into_any_element()
+                        })
                         .into_any_element(),
                     )));
                     if show_size {
