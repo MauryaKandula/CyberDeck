@@ -2253,6 +2253,51 @@ mod tests {
         move_with_writer(false);
     }
 
+    fn stream_pair(case: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = base(case);
+        let (a, b) = (dir.join("original"), dir.join("copy"));
+        for path in [&a, &b] {
+            std::fs::write(path, b"identical primary data").unwrap();
+        }
+        (dir, a, b)
+    }
+
+    #[test]
+    fn stream_move_keeps_source_when_named_data_is_missing() {
+        let (dir, a, b) = stream_pair("stream-missing");
+        std::fs::write(dir.join("original:notes"), b"only copy").unwrap();
+        assert!(matching_meta(&a.metadata().unwrap(), &b.metadata().unwrap()));
+        assert!(!verify_bytes(&a, &b, Transfer::Move, &tracker()).unwrap_or(false));
+        assert_eq!(std::fs::read(dir.join("original:notes")).unwrap(), b"only copy");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stream_move_rejects_different_bytes_at_the_same_length() {
+        let (dir, a, b) = stream_pair("stream-changed");
+        std::fs::write(dir.join("original:notes"), b"east").unwrap();
+        std::fs::write(dir.join("copy:notes"), b"west").unwrap();
+        assert!(matching_meta(&a.metadata().unwrap(), &b.metadata().unwrap()));
+        assert!(!verify_bytes(&a, &b, Transfer::Move, &tracker()).unwrap_or(false));
+        assert_eq!(std::fs::read(dir.join("original:notes")).unwrap(), b"east");
+        assert_eq!(std::fs::read(dir.join("copy:notes")).unwrap(), b"west");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stream_move_preserves_unicode_and_empty_streams() {
+        let (dir, a, b) = stream_pair("stream-complete");
+        for name in ["original", "copy"] {
+            std::fs::write(dir.join(format!("{name}:備考")), vec![17; (1 << 20) + 19]).unwrap();
+            std::fs::write(dir.join(format!("{name}:empty")), b"").unwrap();
+        }
+        assert!(verify_bytes(&a, &b, Transfer::Move, &tracker()).unwrap());
+        assert!(!a.try_exists().unwrap());
+        assert_eq!(std::fs::read(dir.join("copy:備考")).unwrap(), vec![17; (1 << 20) + 19]);
+        assert_eq!(std::fs::read(dir.join("copy:empty")).unwrap().len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn move_readonly_preserves_copy_attributes() {
         use std::fs;
