@@ -2110,6 +2110,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Opt in with two disposable directories on different volumes. Only move
+    /// fresh copies, leaving the fixture and results available for a hash audit.
+    #[test]
+    #[ignore = "requires CYBERDECK_TEST_FIXTURE and CYBERDECK_TEST_DEST on separate volumes"]
+    fn move_between_distinct_volumes() {
+        use std::fs;
+        let fixture = PathBuf::from(std::env::var_os("CYBERDECK_TEST_FIXTURE").unwrap());
+        let dst = PathBuf::from(std::env::var_os("CYBERDECK_TEST_DEST").unwrap());
+        let src = std::env::temp_dir().join("cyberdeck-move-source");
+        assert!(fixture.is_absolute() && dst.is_absolute());
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        assert!(!same_volume(&src, &dst));
+        let names = ["Brief.txt", "夜行列車.bin", "Empty.log"];
+        let sources = names.map(|name| {
+            let file = src.join(name);
+            fs::copy(fixture.join(name), &file).unwrap();
+            file
+        });
+        let sentinel = dst.join("Keep intact.txt");
+        fs::write(&sentinel, b"synthetic sentinel").unwrap();
+        let moved = crate::engine_guard::with_no_shell(|| {
+            transfer(Transfer::Move, &sources, &dst, Arc::new(tracker()))
+        });
+        assert!(moved.unwrap());
+        assert_eq!(fs::read_dir(&src).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), names.len() + 1);
+        assert_eq!(fs::read(sentinel).unwrap(), b"synthetic sentinel");
+        for name in names {
+            assert!(fs::read(fixture.join(name)).unwrap() == fs::read(dst.join(name)).unwrap(), "{name}");
+        }
+    }
+
     #[test]
     fn move_deletes_sources_only_after_everything_arrived() {
         let base = base("fastmove");
