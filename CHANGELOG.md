@@ -7,6 +7,12 @@ The application currently uses the upstream package version 1.3.2. Identify the 
 - Folder arguments, relative paths and Explorer-style selection syntax.
 - Calendar grouping avoids redundant time-zone conversions inside a month. Dates near month boundaries still use local time.
 
+## Archive integrity
+
+- Preserve existing downloads and selected files ending in .part during compression, conversion and editing.
+- Refuse new archive destinations that become occupied during a write. Publish the first split volume last and reject an unrelated trailing volume.
+- Check the original file identity, size and modification time before replacing an edited archive.
+
 ## Transfer integrity
 
 - Verify named source streams before committing native copy-based moves. Preserve the original file when a stream is missing, differs or cannot be checked.

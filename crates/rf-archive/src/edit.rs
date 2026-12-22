@@ -87,8 +87,7 @@ pub fn add(
     if !inner.is_empty() {
         sanitize(&inner)?;
     }
-    let part = part_path(archive);
-    let mut items = collect(sources, &[archive.to_path_buf(), part])?;
+    let mut items = collect(sources, &[archive.to_path_buf()])?;
 
     // Names that already exist in the archive (files, folders and the folders they imply).
     let mut taken: HashSet<String> = HashSet::new();
@@ -268,7 +267,7 @@ pub fn create_dir(
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    fs::create_dir_all(&scratch)?;
+    fs::create_dir(&scratch)?;
     let mtime = fs::metadata(&scratch).and_then(|m| m.modified()).ok();
     let item = Item { path: scratch.clone(), name: full, is_dir: true, size: 0, mtime };
     let res = rewrite(archive, opts, &|_| false, &|_| None, vec![item], progress, cancelled);
@@ -315,8 +314,20 @@ fn rewrite(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Info> {
     let kind = kind_of(archive).context(crate::tr::tr("Desteklenmeyen arşiv türü"))?;
-    let part = part_path(archive);
-    let _ = fs::remove_file(&part); // stale leftover of a crashed edit
+    // A second editor may replace the original while we rebuild it. Keep the
+    // old handle alive so its identity cannot be recycled until we finish.
+    let mut input = fs::OpenOptions::new();
+    input.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+        input.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0);
+    }
+    let original = input.open(archive)?;
+    let original_id = crate::volume::file_id(&original)?;
+    let before = original.metadata()?;
+    let (mut staged, file) = crate::OwnedPart::create(&part_path(archive))?;
     let new_total: u64 = items.iter().map(|i| i.size).sum();
     let mut ctx = CompressCtx {
         progress,
@@ -337,25 +348,29 @@ fn rewrite(
         r
     };
     let res = match kind {
-        Kind::Zip => rewrite_zip(archive, &part, opts, removed, &map, &items, &mut ctx),
-        Kind::SevenZ => rewrite_7z(archive, &part, opts, removed, &map, &items, &mut ctx),
-        _ => rewrite_tar(kind, archive, &part, removed, &map, &items, &mut ctx),
+        Kind::Zip => rewrite_zip(archive, file, opts, removed, &map, &items, &mut ctx),
+        Kind::SevenZ => rewrite_7z(archive, file, opts, removed, &map, &items, &mut ctx),
+        _ => rewrite_tar(kind, archive, file, removed, &map, &items, &mut ctx),
     };
     match res {
         Ok(n) if n == 0 && items.is_empty() && mapped.get() == 0 => {
-            let _ = fs::remove_file(&part);
             Ok(Info { removed: 0, mapped: 0, archive_bytes: fs::metadata(archive).map(|m| m.len()).unwrap_or(0) })
         }
         Ok(n) => {
-            if let Err(e) = fs::rename(&part, archive) {
-                let _ = fs::remove_file(&part);
+            staged.check()?;
+            let current = fs::symlink_metadata(archive)?;
+            if crate::is_reparse(&current) || current.len() != before.len() || current.modified()? != before.modified()?
+                || crate::volume::file_id(&fs::File::open(archive)?)? != original_id {
+                bail!("Archive changed while editing: {}", archive.display());
+            }
+            if let Err(e) = fs::rename(&staged.path, archive) {
                 return Err(anyhow::Error::new(e).context(crate::tr::tr("Arşiv güncellenemedi: {path}").replace("{path}", &archive.display().to_string())));
             }
+            staged.committed = true;
             ctx.emit(true);
             Ok(Info { removed: n, mapped: mapped.get(), archive_bytes: fs::metadata(archive).map(|m| m.len()).unwrap_or(0) })
         }
         Err(e) => {
-            let _ = fs::remove_file(&part);
             if ctx.was_cancelled || (ctx.cancelled)() { Err(Cancelled.into()) } else { Err(e) }
         }
     }
@@ -363,7 +378,7 @@ fn rewrite(
 
 fn rewrite_zip(
     archive: &Path,
-    part: &Path,
+    file: fs::File,
     opts: &Options,
     removed: &dyn Fn(&str) -> bool,
     map: &dyn Fn(&str) -> Option<String>,
@@ -383,7 +398,7 @@ fn rewrite_zip(
     }
     ctx.total += keep_bytes;
     let pw = if encrypted { opts.pw() } else { None };
-    let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, crate::create_part(part)?));
+    let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, file));
     let mut n_removed = 0u64;
     for i in 0..za.len() {
         check(ctx)?;
@@ -628,7 +643,7 @@ fn sz_reencode<W: Write + Seek>(
 /// Copies untouched blocks as they are, so a rename writes only a new header.
 fn rewrite_7z(
     archive: &Path,
-    part: &Path,
+    file: fs::File,
     opts: &Options,
     removed: &dyn Fn(&str) -> bool,
     map: &dyn Fn(&str) -> Option<String>,
@@ -677,7 +692,6 @@ fn rewrite_7z(
         };
     }
 
-    let file = crate::create_part(part).with_context(|| crate::tr::tr("7z oluşturulamadı"))?;
     let mut sw = sevenz_rust2::ArchiveWriter::new(BufWriter::with_capacity(CHUNK, file))
         .map_err(|e| anyhow::Error::new(e).context(crate::tr::tr("7z oluşturulamadı")))?;
     sw.set_content_methods(sz_content_methods_mt(5, pw, true, None));
@@ -727,7 +741,7 @@ fn rewrite_7z(
 fn rewrite_tar(
     kind: Kind,
     archive: &Path,
-    part: &Path,
+    file: fs::File,
     removed: &dyn Fn(&str) -> bool,
     map: &dyn Fn(&str) -> Option<String>,
     items: &[Item],
@@ -737,7 +751,7 @@ fn rewrite_tar(
     ctx.total += old_len;
     let counter = Rc::new(Cell::new(0u64));
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter.clone())?);
-    let out = BufWriter::with_capacity(CHUNK, crate::create_part(part)?);
+    let out = BufWriter::with_capacity(CHUNK, file);
     let n: u64;
     let finish: Box<dyn FnOnce() -> io::Result<()>>;
     match kind {
@@ -881,6 +895,24 @@ mod tests {
 
     fn err(r: Result<EditStats>) -> String {
         format!("{:#}", r.unwrap_err())
+    }
+
+    #[test]
+    fn archive_collision_edit_refuses_an_external_replacement() {
+        let (out, arch) = build(Some(Format::Zip), "edit.zip", None);
+        let replacement = out.join("replacement");
+        fs::copy(&arch, &replacement).unwrap();
+        let prior = fs::read(&arch).unwrap();
+        let replace = || {
+            if replacement.exists() { fs::rename(&replacement, &arch).unwrap(); }
+            false
+        };
+        let result = rename(&arch, "proje/a.txt", "new.txt", &opts(None), &mut |_| {}, &replace);
+        assert!(!replacement.exists());
+        assert!(result.is_err());
+        assert_eq!(fs::read(&arch).unwrap(), prior);
+        assert!(!part_path(&arch).exists());
+        fs::remove_dir_all(out).unwrap();
     }
 
     #[test]

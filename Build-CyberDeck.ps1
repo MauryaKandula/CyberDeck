@@ -20,6 +20,8 @@ try {
             }
             & cargo test @options -p rf-core --lib
             if ($LASTEXITCODE) {throw 'Core tests failed'}
+            & cargo test @options -p rf-archive --lib -- archive_collision volume::tests:: split_part_in_the_input --test-threads=1
+            if ($LASTEXITCODE) {throw 'Archive collision tests failed'}
             # The Windows transfer tests use disposable trees beneath TEMP.
             # Run serially because the recovery journal directory is process-wide.
             & cargo test @options -p rf-win --lib -- fastcopy:: --test-threads=1

@@ -30,6 +30,10 @@ The script builds a per-user MSI with a CyberDeck Start menu shortcut and writes
 
 This unsigned installer is for disposable Windows VM testing only. Snapshot the guest first. Test install, launching, repair, upgrade and uninstall, then revert the guest. The packaging script never installs the MSI.
 
+## Archive writes
+
+The build tests include archive collision checks. When creating, converting or editing an archive, existing .part files are treated as user data. Selected downloads can therefore be included in an archive. Review your selection before sharing it. If a destination becomes occupied during creation, inspect the existing file before retrying. Avoid editing the same archive from multiple apps.
+
 ## Recovering a transfer
 
 A file at an unfinished destination may have changed since the interruption. Review any new conflict prompt before choosing Replace. Keep Both preserves the existing file. Cancel at this prompt leaves the recovery journal available. When no prompt handler is present the engine chooses Keep Both. Restarting a large unfinished transfer may require enough space to copy that file again.

@@ -202,7 +202,7 @@ struct Written {
     cursor: u64,
     used: u64,
     /// The file made for the part, to know it again (see [`VolumeWriter::part`]).
-    id: (u64, u64),
+    staged: crate::OwnedPart,
 }
 
 const ZEROS: [u8; 4096] = [0; 4096];
@@ -238,13 +238,13 @@ impl VolumeWriter {
             }
             let path = part_name(&self.path, i, true);
             if i == self.parts.len() {
-                let file = crate::create_part(&path).map_err(|e| at_path(e, &path))?;
-                let id = file_id(&file)?;
-                self.parts.push(Written { file: Some(file), cursor: 0, used: 0, id });
+                let (staged, file) = crate::OwnedPart::create(&path).map_err(|e| at_path(e, &path))?;
+                self.parts.push(Written { file: Some(file), cursor: 0, used: 0, staged });
             } else {
                 // only the file made for the part: another file, or a link, may have been put at its name since
-                let file = File::options().write(true).open(&path).map_err(|e| at_path(e, &path))?;
-                if file_id(&file)? != self.parts[i].id {
+                let path = &self.parts[i].staged.path;
+                let file = File::options().write(true).open(path).map_err(|e| at_path(e, &path))?;
+                if file_id(&file)? != self.parts[i].staged.id {
                     return Err(io::Error::other(cannot_save(&path)));
                 }
                 self.parts[i].file = Some(file);
@@ -277,42 +277,35 @@ impl VolumeWriter {
         for p in &mut self.parts {
             p.file = None;
         }
-        let names: Vec<(PathBuf, PathBuf)> = match self.parts.len() {
-            1 => vec![(part_name(&self.path, 0, true), self.path.clone())],
-            n => (0..n).map(|i| (part_name(&self.path, i, true), part_name(&self.path, i, false))).collect(),
-        };
-        let mut renamed = 0;
-        let mut rename_all = || -> io::Result<()> {
-            // a single part takes the archive's own name, found free at the start
-            if names.len() > 1 {
-                if let Some((_, taken)) = names.iter().find(|(_, to)| fs::symlink_metadata(to).is_ok()) {
-                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, cannot_save(taken)));
+        let single = self.parts.len() == 1;
+        if !single {
+            // A reader follows consecutive volumes. An older file immediately
+            // after our set would look like an additional part of this archive.
+            for i in 0..=self.parts.len() {
+                let to = part_name(&self.path, i, false);
+                if fs::symlink_metadata(&to).is_ok() {
+                    return Err(io::Error::new(io::ErrorKind::AlreadyExists, cannot_save(&to)));
                 }
             }
-            for (from, to) in &names {
-                fs::rename(from, to).map_err(|e| at_path(e, to))?;
-                renamed += 1;
-            }
-            Ok(())
-        };
-        if let Err(e) = rename_all() {
-            for (i, (from, to)) in names.iter().enumerate() {
-                let _ = fs::remove_file(if i < renamed { to } else { from });
-            }
-            return Err(e);
         }
-        Ok(names[0].1.clone())
+        let mut first = None;
+        // Publish the entry point (.001) last. Each rename still refuses
+        // destinations created after the preflight check.
+        for (i, part) in self.parts.iter_mut().enumerate().rev() {
+            let to = if single { self.path.clone() } else { part_name(&self.path, i, false) };
+            part.staged.publish(&to).map_err(|e| at_path(e, &to))?;
+            // Until all renames succeed, rollback can only remove our own files.
+            if i == 0 { first = Some(to.clone()); }
+            part.staged.path = to;
+        }
+        for part in &mut self.parts {
+            part.staged.committed = true;
+        }
+        first.ok_or_else(|| io::Error::other(cannot_save(&self.path)))
     }
 
-    /// Removes the parts written so far (the archive failed or was cancelled).
-    pub(crate) fn discard(mut self) {
-        for p in &mut self.parts {
-            p.file = None;
-        }
-        for i in 0..self.parts.len() {
-            let _ = fs::remove_file(part_name(&self.path, i, true));
-        }
-    }
+    /// Dropping the open handles and their guards removes only this run's parts.
+    pub(crate) fn discard(self) {}
 }
 
 impl Write for VolumeWriter {
@@ -365,15 +358,6 @@ fn part_name(path: &Path, i: usize, writing: bool) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Removes the parts a stopped run left at the archive's names, which would otherwise be packed into the new archive.
-pub(crate) fn remove_leftover_parts(path: &Path) {
-    for i in 0.. {
-        if fs::remove_file(part_name(path, i, true)).is_err() {
-            break;
-        }
-    }
-}
-
 fn cannot_save(path: &Path) -> String {
     crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &path.display().to_string())
 }
@@ -384,14 +368,14 @@ fn at_path(e: io::Error, path: &Path) -> io::Error {
 
 /// What tells a file from any other: its device and inode, on Windows its volume and its index there.
 #[cfg(unix)]
-fn file_id(f: &File) -> io::Result<(u64, u64)> {
+pub(super) fn file_id(f: &File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let m = f.metadata()?;
     Ok((m.dev(), m.ino()))
 }
 
 #[cfg(windows)]
-fn file_id(f: &File) -> io::Result<(u64, u64)> {
+pub(super) fn file_id(f: &File) -> io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
@@ -482,7 +466,8 @@ mod tests {
         assert!(e.to_string().contains("a.zip.001.part"), "{e}");
         assert_eq!(fs::read(&first).unwrap(), b"not the archive's");
         w.discard();
-        assert!(names_in(&dir).is_empty());
+        assert_eq!(names_in(&dir), ["a.zip.001.part"]);
+        assert_eq!(fs::read(first).unwrap(), b"not the archive's");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -500,21 +485,32 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The parts of a failed archive go, and so do those a run that stopped halfway left; nothing else does.
     #[test]
-    fn discarded_and_leftover_parts_are_removed() {
+    fn a_trailing_volume_cannot_be_mistaken_for_part_of_a_new_set() {
+        let dir = tmp("trailing");
+        let mut w = VolumeWriter::new(&dir.join("a.zip"), 4).unwrap();
+        w.write_all(b"0123456789").unwrap();
+        fs::write(dir.join("a.zip.004"), b"unrelated").unwrap();
+        assert!(w.finish().is_err());
+        assert_eq!(names_in(&dir), ["a.zip.004"]);
+        assert_eq!(fs::read(dir.join("a.zip.004")).unwrap(), b"unrelated");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discarded_parts_preserve_other_downloads() {
         let dir = tmp("left");
         let path = dir.join("a.tar");
-        let mut w = VolumeWriter::new(&path, 4).unwrap();
+        let existing = dir.join("a.tar.002.part");
+        fs::write(&existing, b"download").unwrap();
+        let mut w = VolumeWriter::with_open_max(&path, 4, 1).unwrap();
         w.write_all(b"0123456789").unwrap();
-        assert_eq!(names_in(&dir).len(), 3);
+        w.seek(SeekFrom::Start(5)).unwrap();
+        w.write_all(b"X").unwrap();
+        assert_eq!(names_in(&dir).len(), 4);
         w.discard();
-        assert!(names_in(&dir).is_empty());
-        for n in ["a.tar.001.part", "a.tar.002.part", "a.tar.001", "a.tar.004.part", "b.tar.001.part"] {
-            fs::write(dir.join(n), b"x").unwrap();
-        }
-        remove_leftover_parts(&path);
-        assert_eq!(names_in(&dir), ["a.tar.001", "a.tar.004.part", "b.tar.001.part"]);
+        assert_eq!(names_in(&dir), ["a.tar.002.part"]);
+        assert_eq!(fs::read(existing).unwrap(), b"download");
         let _ = fs::remove_dir_all(&dir);
     }
 }

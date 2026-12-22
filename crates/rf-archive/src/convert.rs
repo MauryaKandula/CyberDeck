@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, anyhow};
 
 use super::{
-    CHUNK, Cancelled, CompressCtx, CompressOptions, Format, Kind, Options, Part, PasswordError, Progress, SOLID_BLOCK, compress_with, create_part,
+    CHUNK, Cancelled, CompressCtx, CompressOptions, Format, Kind, Options, Part, PasswordError, Progress, SOLID_BLOCK, compress_with, OwnedPart,
     extract, is_tar, kind_of, open_stream, own, own_archive, sanitize, source_len, split_name, sz_content_methods_mt, tar_mtime, unique_path,
     zipwrite, zstd_encoder,
 };
@@ -68,8 +68,8 @@ pub(crate) fn convert(
         }
         Source::Tar(_) => (Vec::new(), source_len(archive)?, 0),
     };
-    let file = create_part(&part_path).with_context(|| crate::tr::tr("Oluşturulamadı: {path}").replace("{path}", &part_path.display().to_string()))?;
-    let mut part = Part::One(file, part_path.clone());
+    let (mut staged, file) = OwnedPart::create(&part_path).with_context(|| crate::tr::tr("Oluşturulamadı: {path}").replace("{path}", &part_path.display().to_string()))?;
+    let mut part = Part::One(file, staged.path.clone());
     let packed = AtomicU64::new(0);
     let (tx, rx) = sync_channel::<Msg>(AHEAD);
     let mut s = Stream {
@@ -111,17 +111,17 @@ pub(crate) fn convert(
     });
     drop(part);
     let res = res.and_then(|()| {
-        fs::rename(&part_path, &dest).with_context(|| crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &dest.display().to_string()))
+        staged.publish(&dest).with_context(|| crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &dest.display().to_string()))
     });
     match res {
         Ok(()) => {
+            staged.committed = true;
             s.done = s.total.saturating_sub(s.base);
             s.packed = None;
             s.emit(true);
             Ok(dest)
         }
         Err(e) => {
-            let _ = fs::remove_file(&part_path);
             if s.was_cancelled || ctx.was_cancelled || cancelled() { Err(Cancelled.into()) } else { Err(e) }
         }
     }
@@ -143,7 +143,9 @@ fn through_folder(
     }
     let dir = archive.parent().unwrap_or(Path::new("."));
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let work = Gone(dir.join(format!(".rf-convert-{}-{stamp}", std::process::id())));
+    let path = dir.join(format!(".rf-convert-{}-{stamp}", std::process::id()));
+    fs::create_dir(&path)?;
+    let work = Gone(path);
     let mut half = |p: Progress, second: bool| {
         let total = p.total_bytes.max(1);
         progress(Progress { done_bytes: if second { total + p.done_bytes } else { p.done_bytes }, total_bytes: total * 2, current: p.current });
@@ -154,8 +156,8 @@ fn through_folder(
     let (stem, _) = split_name(&name);
     let stem = if stem.is_empty() { "Arşiv" } else { stem };
     let dest = unique_path(&dir.join(format!("{stem}.{}", format.extension())), true);
-    compress_with(&sources, &dest, format, level, &CompressOptions::default(), &mut |p| half(p, true), cancelled)?;
-    Ok(dest)
+    let made = compress_with(&sources, &dest, format, level, &CompressOptions::default(), &mut |p| half(p, true), cancelled)?;
+    Ok(made.path)
 }
 
 /// What the members are read from.

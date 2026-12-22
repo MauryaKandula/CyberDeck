@@ -1980,16 +1980,24 @@ pub fn compress_with(
     if let Some(parent) = final_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    if volume.is_some() {
-        volume::remove_leftover_parts(&final_path);
-    }
-    let items = collect(sources, &[final_path.clone(), part_path.clone()])?;
+    // Collect before reserving any output. Existing .part files are user data.
+    let items = collect(sources, std::slice::from_ref(&final_path))?;
     let total: u64 = items.iter().map(|i| i.size).sum();
     let mut ctx = CompressCtx { progress, cancelled, done: 0, total, last_emit: 0, was_cancelled: false, current: String::new() };
 
+    let owned;
     let mut part = match volume {
-        Some(v) => Part::Split(volume::VolumeWriter::new(&final_path, v)?),
-        None => Part::One(create_part(&part_path).with_context(|| crate::tr::tr("Oluşturulamadı: {path}").replace("{path}", &part_path.display().to_string()))?, part_path.clone()),
+        Some(v) => {
+            owned = None;
+            Part::Split(volume::VolumeWriter::new(&final_path, v)?)
+        }
+        None => {
+            let (staged, file) = OwnedPart::create(&part_path)
+                .with_context(|| crate::tr::tr("Oluşturulamadı: {path}").replace("{path}", &part_path.display().to_string()))?;
+            let part = Part::One(file, staged.path.clone());
+            owned = Some(staged);
+            part
+        }
     };
     let res = match format {
         Format::Zip => write_zip(&items, &mut part, level, password, &mut ctx),
@@ -2002,9 +2010,11 @@ pub fn compress_with(
         Ok(()) => {
             let (path, archive_bytes) = match part {
                 Part::One(file, _) => {
+                    let archive_bytes = file.metadata()?.len();
                     drop(file);
-                    let archive_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-                    fs::rename(&part_path, &final_path).with_context(|| crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &final_path.display().to_string()))?;
+                    let mut staged = owned.expect("single archive");
+                    staged.publish(&final_path).with_context(|| crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &final_path.display().to_string()))?;
+                    staged.committed = true;
                     (final_path.clone(), archive_bytes)
                 }
                 Part::Split(parts) => {
@@ -2023,10 +2033,7 @@ pub fn compress_with(
         }
         Err(e) => {
             match part {
-                Part::One(file, _) => {
-                    drop(file);
-                    let _ = fs::remove_file(&part_path);
-                }
+                Part::One(file, _) => drop(file),
                 Part::Split(parts) => parts.discard(),
             }
             if ctx.was_cancelled || (ctx.cancelled)() { Err(Cancelled.into()) } else { Err(e) }
@@ -2218,14 +2225,47 @@ pub const DICT_MAX: u64 = 1 << 30;
 /// means decoding everything.
 const SOLID_BLOCK: u64 = 1 << 30;
 
-/// Opens the file an archive is written into before it is renamed into place (`<archive>.part`). Its name can be known in advance, so
-/// whoever can write to the folder could put a link there between our removal of a leftover and the open, and a plain create would
-/// follow it and write over the file it points to (a private security report: a folder shared with others). A leftover (a crashed run's, or
-/// such a link: removing a link removes the link, not what it points to) is removed, then the file is made new: an open that finds
-/// anything at the name fails instead of following it.
-pub(crate) fn create_part(part: &Path) -> std::io::Result<File> {
-    let _ = fs::remove_file(part);
+/// Never remove an existing .part file. It may be an input, a download,
+/// or another writer's in-progress archive.
+pub(crate) fn create_part(part: &Path) -> io::Result<File> {
     fs::OpenOptions::new().write(true).create_new(true).open(part)
+}
+
+/// Record which file we actually created. A path alone is not ownership.
+struct OwnedPart {
+    path: PathBuf,
+    id: (u64, u64),
+    committed: bool,
+}
+
+impl OwnedPart {
+    fn create(requested: &Path) -> io::Result<(Self, File)> {
+        let path = unique_path(requested, true);
+        let file = create_part(&path)?;
+        let id = volume::file_id(&file)?;
+        Ok((Self { path, id, committed: false }, file))
+    }
+
+    fn check(&self) -> io::Result<()> {
+        let m = fs::symlink_metadata(&self.path)?;
+        if !m.is_file() || is_reparse(&m) || volume::file_id(&File::open(&self.path)?)? != self.id {
+            return Err(io::Error::other("Archive staging file changed"));
+        }
+        Ok(())
+    }
+
+    fn publish(&self, dest: &Path) -> io::Result<()> {
+        self.check()?;
+        rename_new(&self.path, dest)
+    }
+}
+
+impl Drop for OwnedPart {
+    fn drop(&mut self) {
+        if !self.committed && self.check().is_ok() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// What [`compress_with`] writes an archive into before it gets its name: its `.part` file, or the parts it is split into.
@@ -2407,8 +2447,7 @@ mod tests {
         assert_eq!(kind_of_name("project.tar (draft).gz"), Some(Kind::Gz));
     }
 
-    /// A private security report: a link someone put at the `.part` name is never written through, and a name that is taken when the file is
-    /// made fails instead of being opened (what closes the window between the removal and the open).
+    /// The staged output must never follow or remove an existing link.
     #[test]
     fn the_part_file_never_writes_through_a_link_put_at_its_name() {
         let dir = std::env::temp_dir().join(format!("rf-part-link-{}", std::process::id()));
@@ -2423,16 +2462,33 @@ mod tests {
         let linked = std::os::unix::fs::symlink(&victim, &part).is_ok();
         // (making links needs Developer Mode on Windows: without it the first half has nothing to try)
         if linked {
-            let mut f = create_part(&part).unwrap();
-            std::io::Write::write_all(&mut f, b"archive").unwrap();
-            drop(f);
-            assert_eq!(fs::read(&victim).unwrap(), b"keep me", "the link's target is untouched");
-            assert!(!fs::symlink_metadata(&part).unwrap().file_type().is_symlink(), "the part file is a file of its own");
+            assert!(create_part(&part).is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+            assert!(fs::symlink_metadata(&part).unwrap().file_type().is_symlink());
         }
         // anything at the name when it is made: an error, never an open
         fs::write(dir.join("taken"), b"x").unwrap();
         assert!(fs::OpenOptions::new().write(true).create_new(true).open(dir.join("taken")).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires a fresh CYBERDECK_ZIP_AUDIT output folder for an external reader"]
+    fn zip_roundtrip_for_external_reader() {
+        let dir = PathBuf::from(std::env::var_os("CYBERDECK_ZIP_AUDIT").unwrap());
+        assert!(dir.is_absolute());
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("Documents");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(source.join("Empty")).unwrap();
+        fs::write(source.join("夜行列車.txt"), "東京\n").unwrap();
+        fs::write(source.join("blank.log"), b"").unwrap();
+        fs::write(source.join("sample.bin"), (0..=255u8).collect::<Vec<_>>().repeat(4097)).unwrap();
+        fs::write(dir.join("bundle.zip.part"), b"download").unwrap();
+        let zip = dir.join("bundle.zip");
+        let stats = compress(&[source], &zip, Format::Zip, 6, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(stats.files, 3);
+        extract(&zip, &dir.join("unpacked"), &mut |_| {}, &|| false).unwrap();
     }
 
     #[test]
@@ -3088,16 +3144,18 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A part that a run which stopped halfway left in the folder being packed is not packed into the new archive.
+    /// A selected folder's previous download belongs in the archive.
     #[test]
-    fn a_leftover_part_is_not_packed() {
+    fn split_part_in_the_input_is_preserved_and_packed() {
         let root = make_tree();
-        fs::write(root.join("proje.zip.001.part"), b"left behind").unwrap();
+        let previous = root.join("proje.zip.001.part");
+        fs::write(&previous, b"left behind").unwrap();
         let opts = CompressOptions { volume_size: Some(10_000), ..Default::default() };
         let st = compress_with(&[root.clone()], &root.join("proje.zip"), Format::Zip, 0, &opts, &mut |_| {}, &|| false).unwrap();
         let entries = list(&st.path).unwrap();
-        assert!(!entries.iter().any(|e| e.path.contains("proje.zip")), "{:?}", entries.iter().map(|e| &e.path).collect::<Vec<_>>());
-        assert_eq!(entries.iter().filter(|e| !e.is_dir).count(), 4);
+        assert!(entries.iter().any(|e| e.path.ends_with("proje.zip.001.part")));
+        assert_eq!(entries.iter().filter(|e| !e.is_dir).count(), 5);
+        assert_eq!(fs::read(previous).unwrap(), b"left behind");
         let _ = fs::remove_dir_all(&root);
     }
 
