@@ -435,6 +435,8 @@ struct DayCtx {
     today_week: chrono::IsoWeek,
     last_week: chrono::IsoWeek,
     last_month: (i32, u32),
+    #[cfg(windows)]
+    offsets: std::cell::RefCell<std::collections::HashMap<i32, Option<[chrono::FixedOffset; 2]>>>,
 }
 
 impl DayCtx {
@@ -442,7 +444,47 @@ impl DayCtx {
         use chrono::Datelike;
         let today = now.date_naive();
         let last_month = if now.month() == 1 { (now.year() - 1, 12) } else { (now.year(), now.month() - 1) };
-        DayCtx { now, today, today_week: today.iso_week(), last_week: (today - chrono::Duration::days(7)).iso_week(), last_month }
+        DayCtx {
+            now, today, today_week: today.iso_week(), last_week: (today - chrono::Duration::days(7)).iso_week(), last_month,
+            #[cfg(windows)]
+            offsets: Default::default(),
+        }
+    }
+
+    /// Chrono's Windows backend uses the UTC year to obtain the two possible
+    /// offsets. Keep them for this view only so a zone change affects the next view.
+    #[cfg(windows)]
+    fn year_offsets(year: i32) -> Option<[chrono::FixedOffset; 2]> {
+        use windows::Win32::System::Time::{GetTimeZoneInformationForYear, TIME_ZONE_INFORMATION};
+        let mut rules = TIME_ZONE_INFORMATION::default();
+        // SAFETY: None requests the current zone and rules is a writable output.
+        unsafe { GetTimeZoneInformationForYear(year as u16, None, &mut rules) }.ok()?;
+        let offset = |bias| chrono::FixedOffset::west_opt(rules.Bias.checked_add(bias)?.checked_mul(60)?);
+        Some([offset(rules.StandardBias)?, offset(rules.DaylightBias)?])
+    }
+
+    #[cfg(windows)]
+    fn unambiguous_date(utc: chrono::NaiveDateTime, [standard, daylight]: [chrono::FixedOffset; 2]) -> Option<chrono::NaiveDate> {
+        let date = utc.checked_add_offset(standard)?.date();
+        (standard == daylight || date == utc.checked_add_offset(daylight)?.date()).then_some(date)
+    }
+
+    fn local_date(&self, ms: i64) -> Option<chrono::NaiveDate> {
+        if ms == 0 { return None; }
+        #[cfg(windows)]
+        {
+            use chrono::Datelike;
+            let utc = chrono::DateTime::from_timestamp_millis(ms)?.naive_utc();
+            let year = utc.year();
+            if (1601..=9999).contains(&year) {
+                let offsets = *self.offsets.borrow_mut().entry(year).or_insert_with(|| Self::year_offsets(year));
+                if let Some(date) = offsets.and_then(|pair| Self::unambiguous_date(utc, pair)) {
+                    return Some(date);
+                }
+            }
+        }
+        // When the calendar dates differ, let Chrono resolve the actual transition.
+        self.local(ms).map(|t| t.date())
     }
 
     /// A time as the local calendar shows it, or None for no time. Only 0 is no time: a negative one is a real date
@@ -465,10 +507,10 @@ fn relative_day(ms: i64, now: chrono::DateTime<chrono::Local>) -> (u32, &'static
 
 fn relative_day_in(ms: i64, ctx: &DayCtx) -> (u32, &'static str) {
     use chrono::Datelike;
-    let Some(t) = ctx.local(ms) else {
+    let Some(t) = ctx.local_date(ms) else {
         return (10, "Bilinmiyor");
     };
-    let (day, now) = (t.date(), &ctx.now);
+    let (day, now) = (t, &ctx.now);
     let days = (ctx.today - day).num_days();
     match days {
         d if d < 0 => (0, "Gelecekte"),
@@ -497,7 +539,7 @@ fn calendar_parts(ctx: &DayCtx, ms: i64, group: GroupBy) -> Option<(u32, u32, u3
             return Some((utc.year() as u32, utc.month(), utc.day()));
         }
     }
-    let t = ctx.local(ms)?;
+    let t = ctx.local_date(ms)?;
     Some((t.year().clamp(0, 9999) as u32, t.month(), t.day()))
 }
 
@@ -15015,6 +15057,38 @@ mod autoscroll_tests {
 
 #[cfg(test)]
 mod date_group_tests {
+    #[cfg(windows)]
+    #[test]
+    fn both_sides_of_midnight_use_the_actual_zone_when_needed() {
+        use super::DayCtx;
+        use chrono::{FixedOffset, TimeZone, Utc};
+        for (winter, summer) in [(-300, -240), (600, 660), (630, 660), (345, 345), (-210, -150), (0, 60)] {
+            let offsets = [winter, summer].map(|m| FixedOffset::east_opt(m * 60).unwrap());
+            for minute in 0..1440 {
+                let utc = Utc.with_ymd_and_hms(2024, 2, 29, minute / 60, minute % 60, 0).unwrap();
+                let [a, b] = offsets.map(|o| utc.with_timezone(&o).date_naive());
+                assert_eq!(DayCtx::unambiguous_date(utc.naive_utc(), offsets), (a == b).then_some(a));
+            }
+        }
+    }
+
+    #[test]
+    fn cached_dates_match_direct_local_conversion_across_the_year() {
+        use super::DayCtx;
+        use chrono::TimeZone;
+        let ctx = DayCtx::new(chrono::Local::now());
+        for year in [1969, 2024, 2026] {
+            let start = chrono::Utc.with_ymd_and_hms(year, 1, 1, 0, 0, 0).unwrap().timestamp_millis();
+            for half_hour in 0..(366 * 48i64) {
+                let ms = start + half_hour * 1_800_000;
+                assert_eq!(ctx.local_date(ms), ctx.local(ms).map(|t| t.date()), "{ms}");
+            }
+        }
+        for ms in [i64::MIN, -1, 0, 1, i64::MAX] {
+            assert_eq!(ctx.local_date(ms), ctx.local(ms).map(|t| t.date()));
+        }
+    }
+
     #[test]
     fn calendar_groups_match_local_time_at_month_edges_and_interior() {
         use super::{DayCtx, GroupBy, calendar_parts, calendar_rank};
