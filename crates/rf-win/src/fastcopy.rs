@@ -1393,7 +1393,7 @@ fn walk_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// For moves, commit each file under the same handles that verified it.
-/// At most two handles per worker, even for trees with millions of entries.
+/// Each worker holds handles only for its current file and any named streams.
 fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker, kind: Transfer) -> Vec<PathBuf> {
     if mode == Verify::Off || pairs.is_empty() {
         return Vec::new();
@@ -1471,6 +1471,74 @@ fn same_readers(fa: &mut impl std::io::Read, fb: &mut impl std::io::Read, ba: &m
     }
 }
 
+/// Enumerate the verified source handle, not a path that could be reopened.
+/// A failed query on a stream-capable volume is never an empty inventory.
+fn named_streams(file: &std::fs::File) -> std::io::Result<Vec<OsString>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, HANDLE};
+    use windows::Win32::Storage::FileSystem::{FileStreamInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW};
+    use windows::Win32::System::SystemServices::FILE_NAMED_STREAMS;
+    let handle = HANDLE(file.as_raw_handle());
+    let mut small = [0u64; 64];
+    let mut large = Vec::new();
+    loop {
+        let buf = if large.is_empty() { &mut small[..] } else { &mut large[..] };
+        let bytes = std::mem::size_of_val(buf);
+        // SAFETY: file owns the handle. The aligned, initialized storage remains
+        // valid for the call and the parser checks every variable-length field.
+        let result = unsafe {
+            GetFileInformationByHandleEx(handle, FileStreamInfo, buf.as_mut_ptr().cast(), bytes as u32)
+        };
+        match result {
+            Ok(()) => return parse_streams(buf),
+            Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() || e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+                if bytes >= 1024 * 1024 {
+                    return Err(std::io::Error::other("Stream inventory exceeds verification limit"));
+                }
+                large.resize(bytes * 2 / 8, 0u64);
+            }
+            Err(e) => {
+                let mut flags = 0;
+                // SAFETY: flags is writable and no other outputs are requested.
+                unsafe { GetVolumeInformationByHandleW(handle, None, None, None, Some(&mut flags), None) }
+                    .map_err(std::io::Error::other)?;
+                return if flags & FILE_NAMED_STREAMS == 0 { Ok(Vec::new()) } else { Err(std::io::Error::other(e)) };
+            }
+        }
+    }
+}
+
+fn parse_streams(mut words: &[u64]) -> std::io::Result<Vec<OsString>> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Storage::FileSystem::FILE_STREAM_INFO;
+    const HEADER: usize = std::mem::offset_of!(FILE_STREAM_INFO, StreamName);
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid stream inventory");
+    let mut streams = Vec::new();
+    loop {
+        let first = *words.first().ok_or_else(invalid)?;
+        let next = first as u32 as usize;
+        let len = (first >> 32) as usize;
+        let size = std::mem::size_of_val(words);
+        if len % 2 != 0 || len > size.saturating_sub(HEADER) || size < HEADER
+            || (next != 0 && (next % 8 != 0 || next < HEADER + len || next >= size)) {
+            return Err(invalid());
+        }
+        // SAFETY: the bounds above cover the UTF-16 field and HEADER is even.
+        let raw = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u16>().add(HEADER / 2), len / 2) };
+        if !raw.iter().copied().eq("::$DATA".encode_utf16()) {
+            if raw.len() < 8 || raw[0] != b':' as u16 || !raw[raw.len()-6..].iter().copied().eq(":$DATA".encode_utf16())
+                || raw[1..raw.len()-6].iter().any(|&c| matches!(c, 0 | 47 | 58 | 92)) {
+                return Err(invalid());
+            }
+            streams.push(OsString::from_wide(raw));
+        }
+        if next == 0 {
+            return Ok(streams);
+        }
+        words = &words[next / 8..];
+    }
+}
+
 /// Same bytes; the copy is read past the cache (what the disk holds, not what was just
 /// written to memory).
 fn verify_bytes(a: &Path, b: &Path, kind: Transfer, tracker: &Tracker) -> std::io::Result<bool> {
@@ -1478,7 +1546,7 @@ fn verify_bytes(a: &Path, b: &Path, kind: Transfer, tracker: &Tracker) -> std::i
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        DELETE, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT,
+        DELETE, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_DELETE, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
         FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
         FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FileDispositionInfoEx,
@@ -1523,6 +1591,33 @@ fn verify_bytes(a: &Path, b: &Path, kind: Transfer, tracker: &Tracker) -> std::i
         return Ok(false);
     }
     if moving {
+        // Named data may be absent even when the main bytes and times match.
+        // Reuse the comparison buffers and keep each pair open through commit.
+        let mut guards = Vec::new();
+        let names = named_streams(&fa)?;
+        if names.len() > 256 {
+            return Err(std::io::Error::other("Too many streams to protect during move"));
+        }
+        for name in &names {
+            let path = |p: &Path| {
+                let mut full = p.as_os_str().to_owned();
+                full.push(name);
+                PathBuf::from(full)
+            };
+            let mut left = std::fs::OpenOptions::new().read(true)
+                .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path(a))?;
+            let mut right = std::fs::OpenOptions::new().read(true)
+                .share_mode(FILE_SHARE_READ.0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path(b))?;
+            if !same_readers(&mut left, &mut right, &mut ba, bb)? || tracker.cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            guards.push((left, right));
+        }
+        if (!names.is_empty() && names != named_streams(&fa)?) || tracker.cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         // SAFETY: fa owns this handle until the call completes. The destination
         // remains protected through the source close. No path-based fallback.
         unsafe {
@@ -2282,6 +2377,30 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("original:notes")).unwrap(), b"east");
         assert_eq!(std::fs::read(dir.join("copy:notes")).unwrap(), b"west");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stream_move_grows_the_inventory_and_checks_late_entries() {
+        let (dir, a, b) = stream_pair("stream-many");
+        for i in 0..24 {
+            for path in ["original", "copy"] {
+                std::fs::write(dir.join(format!("{path}:review-{i:03}")), [i]).unwrap();
+            }
+        }
+        assert_eq!(named_streams(&std::fs::File::open(&a).unwrap()).unwrap().len(), 24);
+        assert!(verify_bytes(&a, &b, Transfer::Move, &tracker()).unwrap());
+        for i in 0..24 {
+            assert_eq!(std::fs::read(dir.join(format!("copy:review-{i:03}"))).unwrap(), [i]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stream_inventory_rejects_invalid_offsets_and_lengths() {
+        for bad in [0, 1, 8, 32, u64::MAX, 7 << 32, 64 << 32] {
+            assert!(parse_streams(&[bad, 0, 0, 0]).is_err());
+        }
+        assert!(parse_streams(&[]).is_err());
     }
 
     #[test]

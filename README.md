@@ -38,6 +38,8 @@ For native copy-based moves, CyberDeck opens both files against concurrent write
 
 Close editors before moving files. If another program has either file open for writing during verification, the source stays in place and the copy may also remain. Compare both before retrying. Cancellation can leave a partially moved batch because verified files finish individually. Keep backups. Full installer and system integration testing remain open.
 
+For native copy-based moves, verification includes named file streams such as NTFS alternate data streams. A missing or changed stream leaves the source in place. The verifier also keeps the source if it cannot read the stream list or protect all streams within its resource limits (256 named streams per file and a 1 MiB inventory). Avoid changing streams during a move. The check covers file streams only. Directory streams and shell-managed transfers require separate validation.
+
 ## Navigate
 
 | Action | Shortcut |

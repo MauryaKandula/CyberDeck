@@ -9,6 +9,8 @@ The application currently uses the upstream package version 1.3.2. Identify the 
 
 ## Transfer integrity
 
+- Verify named source streams before committing native copy-based moves. Preserve the original file when a stream is missing, differs or cannot be checked.
+
 - Protect both files during the final comparison of a native copy-based move. Delete through the verified source handle so a new file at the old path survives. Retain the source if either file has an active writer during verification.
 
 - Recheck unfinished destination conflicts when resuming a journal. Never infer approval to overwrite a newly arrived file from its name.
