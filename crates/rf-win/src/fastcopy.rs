@@ -1005,10 +1005,9 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
         ok &= absorb_no_shell(crate::fileops::transfer_tracked(kind, &fs, &d, t), fs.len(), &mut left)?;
     }
     // checks: asked for, or a move about to delete its sources
-    let mode = match (tracker.verify_mode(), kind) {
-        (Verify::Off, Transfer::Move) => Verify::Quick,
-        (m, _) => m,
-    };
+    // Matching length and timestamps do not establish that it is safe to
+    // remove the source. Same-volume renames have no copied pairs to read.
+    let mode = if kind == Transfer::Move { Verify::Full } else { tracker.verify_mode() };
     let bad = check(&out.copied, mode, tracker);
     if tracker.cancel.load(Ordering::Relaxed) {
         return Ok(false);
@@ -1221,12 +1220,10 @@ pub fn discard(journal: &Path) {
     let _ = std::fs::remove_file(journal);
 }
 
-/// Carries an interrupted job on with its original plan: no conflict is asked again. A file is
-/// skipped only when the journal says it finished (and its copy is checked in `finish` for every
-/// file, skipped or not). Anything else at a destination is a partial copy from the cut, and is
-/// replaced (through a temporary name, as always). Moves delete sources only after the check.
+/// Recover a transfer without assuming an unfinished destination is ours.
+/// Resolve collisions again before writing anything or rewriting the journal.
 pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
-    let Some(l) = load(journal) else {
+    let Some(mut l) = load(journal) else {
         discard(journal);
         return Ok(true);
     };
@@ -1257,39 +1254,97 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         }
     }
     let mut already = Vec::new();
+    let mut completed_parts = Vec::new();
     let mut index = Vec::new();
+    let mut pending = Vec::new();
+    let mut conflicts = Vec::new();
+    // A numbered alternative must not take another job's planned destination.
+    p.taken.extend(jobs.iter().map(|j| key(&j.dst)));
     for (i, mut j) in jobs.into_iter().enumerate() {
-        let src_there = std::fs::symlink_metadata(&j.src).is_ok();
-        let dst_there = std::fs::symlink_metadata(&j.dst).is_ok();
-        match j.op {
-            Op::Rename => {
-                if !src_there {
-                    continue; // renamed before the cut
-                }
-            }
-            Op::Copy => {
-                let tmp = part_name(&j.dst, &tag);
-                if !src_there {
-                    let _ = std::fs::remove_file(&tmp);
-                    continue; // a move that already deleted it: its copy checked out then
-                }
-                if dst_there && finished.contains(&i) {
-                    let _ = std::fs::remove_file(&tmp);
-                    already.push((j.src.clone(), j.dst.clone()));
-                    continue;
-                }
-                if copies_restartably(true, j.size, &j.src, &j.dst) && (if j.replace { std::fs::symlink_metadata(&tmp).is_ok() } else { dst_there }) {
-                    // a restartable copy cut off mid-way: it carries on where it stopped
-                    j.resume = true;
-                } else {
-                    let _ = std::fs::remove_file(&tmp);
-                    // Replace a partial copy or the file the plan already meant to replace.
-                    j.replace = j.replace || dst_there;
-                }
-            }
+        if j.op == Op::Rename && finished.contains(&i) {
+            continue; // A new file might now occupy the old source path.
         }
-        index.push(i);
-        p.jobs.push(j);
+        let src = match std::fs::symlink_metadata(&j.src) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && l.info.kind == Transfer::Move
+                && j.dst.try_exists()? => continue,
+            Err(e) => return Err(e.into()),
+        };
+        anyhow::ensure!(!is_reparse(&src) && (j.op != Op::Copy || src.is_file()),
+            "Source type changed since interruption: {}", j.src.display());
+        let dst = match std::fs::symlink_metadata(&j.dst) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(d) = dst {
+            anyhow::ensure!(!is_reparse(&d), "Destination is now a link: {}", j.dst.display());
+            anyhow::ensure!(!same_file(&j.src, &j.dst), "Source and destination now refer to the same file: {}", j.dst.display());
+            if finished.contains(&i) {
+                if j.replace {
+                    let part = part_name(&j.dst, &tag);
+                    if !p.taken.contains(&key(&part)) && std::fs::symlink_metadata(&part).is_ok_and(|m| m.is_file() && !is_reparse(&m)) {
+                        completed_parts.push(part);
+                    }
+                }
+                already.push((j.src, j.dst));
+                continue;
+            }
+            conflicts.push(Conflict {
+                src: j.src.clone(), dst: j.dst.clone(),
+                src_dir: src.is_dir(), dst_dir: d.is_dir(),
+                src_size: if src.is_dir() { 0 } else { src.len() },
+                dst_size: if d.is_dir() { 0 } else { d.len() },
+                src_time: src.modified().ok(), dst_time: d.modified().ok(),
+            });
+            pending.push((i, j));
+        } else {
+            // A stale Replace choice must not overwrite a file arriving later.
+            j.replace = false;
+            index.push(i);
+            p.jobs.push(j);
+        }
+    }
+    if !conflicts.is_empty() {
+        let answers = match &tracker.ask {
+            Some(ask) => ask(&conflicts),
+            None => Some(vec![Resolve::KeepBoth; conflicts.len()]),
+        };
+        let Some(answers) = answers else { return Ok(false) };
+        anyhow::ensure!(answers.len() == conflicts.len(), "Incomplete recovery decisions");
+        let rows: Vec<_> = l.records.iter().enumerate().filter_map(|(n, r)| (r.len() == 6 && r[0] == "J").then_some(n)).collect();
+        for (((i, mut j), conflict), answer) in pending.into_iter().zip(conflicts).zip(answers) {
+            if answer == Resolve::Skip {
+                continue;
+            }
+            if answer == Resolve::Replace && !conflict.mismatched() {
+                // Never restart directly over an unrecognized destination.
+                j.resume = j.replace && j.op == Op::Copy && copies_restartably(true, j.size, &j.src, &j.dst)
+                    && std::fs::symlink_metadata(part_name(&j.dst, &tag)).is_ok();
+                j.replace = true;
+            } else {
+                let wanted = match answer {
+                    Resolve::As(name) if plain_name(&name) => j.dst.with_file_name(name),
+                    _ => j.dst.clone(),
+                };
+                j.dst = if p.taken.contains(&key(&wanted)) || std::fs::symlink_metadata(&wanted).is_ok() {
+                    p.free_name(&wanted, conflict.src_dir)
+                } else {
+                    wanted
+                };
+                j.replace = false;
+                p.taken.insert(key(&j.dst));
+            }
+            // A second interruption must resume the name chosen this time.
+            let row = &mut l.records[rows[i]];
+            row[2] = if j.replace { "1" } else { "0" }.into();
+            row[5] = ps(&j.dst);
+            index.push(i);
+            p.jobs.push(j);
+        }
+    }
+    if tracker.cancel.load(Ordering::Relaxed) {
+        return Ok(false);
     }
     if !l.rename && l.info.kind == Transfer::Move {
         for s in &l.info.sources {
@@ -1301,11 +1356,17 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     // a clean journal (no torn tail) to go on recording into
     let w = crate::journal::rewrite(journal, &l.records)?;
     let jr = Jr { w: Mutex::new((w, Instant::now())), path: journal.to_path_buf() };
-    tracker.set_verify(l.info.verify);
+    // Recheck recorded copies before trusting a pre-interruption completion.
+    tracker.set_verify(if already.is_empty() { l.info.verify } else { Verify::Full });
     let threads = if l.rename { 4 } else { threads_for(&l.info.sources, &l.info.dest) };
     let out = run_jobs(p, &tracker, threads, Some((&jr, index)), already);
     let kind = if l.rename { Transfer::Move } else { l.info.kind };
     let r = finish(kind, &l.info.sources, &l.info.dest, &tracker, out);
+    if matches!(r, Ok(true)) {
+        for part in completed_parts {
+            let _ = std::fs::remove_file(part);
+        }
+    }
     // done, failed or cancelled by the user: either way nothing is left to resume
     jr.close();
     notify_folders(l.info.sources.iter().filter_map(|s| s.parent()), &l.info.dest);
@@ -1674,8 +1735,7 @@ mod tests {
 
     /// A copy cut off half-way (some files finished and recorded, one partial at its real name,
     /// a replace whose temporary copy was left behind), then resumed: the result is the same as
-    /// an uncut copy, nothing is asked again, the user's "replace" answer still holds, and the
-    /// journal is gone.
+    /// an uncut copy once the user confirms replacing the ambiguous destinations.
     #[test]
     fn resume_after_a_crash() {
         let b = base("resume");
@@ -1716,9 +1776,8 @@ mod tests {
         let found = interrupted().into_iter().find(|i| i.journal == journal).expect("the cut job is found");
         assert_eq!(found.dest, dst);
         assert!(found.done > 0 && found.done < found.files);
-        // resume: nothing is asked (an `ask` that panics proves it)
-        let mut t2 = tracker();
-        t2.ask = Some(Box::new(|_| panic!("resume must not ask")));
+        // Every existing file without a completion record needs a fresh decision.
+        let t2 = answering(Resolve::Replace);
         assert!(resume(&journal, Arc::new(t2)).unwrap());
         same(&src, &dst.join("kaynak"));
         assert!(!journal.exists(), "the journal is removed once the job is done");
@@ -2314,6 +2373,63 @@ mod tests {
     }
 
     #[test]
+    fn recovery_skip_leaves_both_files_and_closes_the_job() {
+        let (root, journal, src, dst) = interrupted_move("recovery-skip", false);
+        assert!(resume(&journal, Arc::new(answering(Resolve::Skip))).unwrap());
+        assert_eq!(std::fs::read(src).unwrap(), b"east");
+        assert_eq!(std::fs::read(dst).unwrap(), b"west");
+        assert!(!journal.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_copy_as_keeps_an_occupied_name() {
+        let (root, journal, src, dst) = interrupted_move("recovery-as", false);
+        let occupied = dst.with_file_name("booked.txt");
+        std::fs::write(&occupied, b"reserved").unwrap();
+        assert!(resume(&journal, Arc::new(answering(Resolve::As("booked.txt".into())))).unwrap());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"west");
+        assert_eq!(std::fs::read(occupied).unwrap(), b"reserved");
+        assert_eq!(std::fs::read(dst.with_file_name("booked (2).txt")).unwrap(), b"east");
+        assert!(!src.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_rejects_copy_as_outside_the_destination() {
+        let (root, journal, src, dst) = interrupted_move("recovery-escape", false);
+        assert!(resume(&journal, Arc::new(answering(Resolve::As(r"..\outside.txt".into())))).unwrap());
+        assert!(!root.join("outside.txt").exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"west");
+        assert_eq!(std::fs::read(dst.with_file_name("station (2).txt")).unwrap(), b"east");
+        assert!(!src.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_rejects_an_incomplete_decision_list_before_writing() {
+        let (root, journal, src, dst) = interrupted_move("recovery-short", false);
+        let mut t = tracker();
+        t.ask = Some(Box::new(|_| Some(Vec::new())));
+        assert!(resume(&journal, Arc::new(t)).is_err());
+        assert_eq!(std::fs::read(src).unwrap(), b"east");
+        assert_eq!(std::fs::read(dst).unwrap(), b"west");
+        assert!(journal.exists());
+        discard(&journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_no_dialog_never_replaces_an_existing_destination() {
+        let (root, journal, src, dst) = interrupted_move("recovery-default", false);
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"west");
+        assert_eq!(std::fs::read(dst.with_file_name("station (2).txt")).unwrap(), b"east");
+        assert!(!src.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn recovery_keep_both_preserves_existing_file_and_moves_to_free_name() {
         let (root, journal, src, dst) = interrupted_move("recovery-both", false);
         assert!(resume(&journal, Arc::new(answering(Resolve::KeepBoth))).unwrap());
@@ -2344,7 +2460,7 @@ mod tests {
         let journal = jr.path.clone();
         drop(jr);
 
-        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert!(resume(&journal, Arc::new(answering(Resolve::Replace))).unwrap());
         assert_eq!(std::fs::read(&dst_file).unwrap(), b"AAAA", "unrecorded replace with same size+mtime must not be skipped");
         assert!(!src_file.exists(), "move deletes verified source after replacing");
         let _ = std::fs::remove_dir_all(&base);

@@ -7,6 +7,12 @@ The application currently uses the upstream package version 1.3.2. Identify the 
 - Folder arguments, relative paths and Explorer-style selection syntax.
 - Calendar grouping avoids redundant time-zone conversions inside a month. Dates near month boundaries still use local time.
 
+## Transfer integrity
+
+- Recheck unfinished destination conflicts when resuming a journal. Never infer approval to overwrite a newly arrived file from its name.
+- Compare contents before source removal on native copy-based moves, including previously recorded copies. Same-size, same-time differences now leave the source in place.
+- Exercise cancellation, Skip, Keep Both, Copy As, missing prompts and malformed answer lists with isolated test data.
+
 ## Validation
 
 Development checks include synthetic file copies between drives, duplicate-name prompts, date boundaries, navigation history and comparing grouping results on 100,000 generated entries. Repeat the relevant tests on your own build. Run tools/rust_manager_tests.ps1 with the optimized rf-app library test executable and an empty scratch directory for broader file-manager coverage. The script redirects temporary and configuration paths. It provides no OS sandbox.

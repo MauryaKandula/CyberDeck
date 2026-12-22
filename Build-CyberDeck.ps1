@@ -20,6 +20,10 @@ try {
             }
             & cargo test @options -p rf-core --lib
             if ($LASTEXITCODE) {throw 'Core tests failed'}
+            # The Windows transfer tests use disposable trees beneath TEMP.
+            # Run serially because the recovery journal directory is process-wide.
+            & cargo test @options -p rf-win --lib -- fastcopy:: --test-threads=1
+            if ($LASTEXITCODE) {throw 'Windows transfer tests failed'}
             & cargo test @options -p rf-app --lib -- deck_layout::tests date_group_tests:: workspace::tests::crumbs brand::tests select_arg_tests::
             if ($LASTEXITCODE) {throw 'Application tests failed'}
         } finally {

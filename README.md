@@ -16,7 +16,7 @@ Set-Location CyberDeck
 pwsh -NoProfile -File ./Build-CyberDeck.ps1 -Test
 ~~~
 
-The command runs core and selected application tests, builds an optimized executable and writes a fresh folder, portable ZIP and SHA-256 file under dist. Omit -Test for a build only. Use -Offline with a populated Cargo cache. The Cargo target retains its upstream internal name. Launch **CyberDeck.exe** from the generated folder, or extract the entire ZIP first. Settings reside under %LOCALAPPDATA%\CyberDeck\RustPreview.
+The command runs core, Windows transfer and selected application tests, builds an optimized executable and writes a fresh folder, portable ZIP and SHA-256 file under dist. Omit -Test for a build only. Use -Offline with a populated Cargo cache. The Cargo target retains its upstream internal name. Launch **CyberDeck.exe** from the generated folder, or extract the entire ZIP first. Settings reside under %LOCALAPPDATA%\CyberDeck\RustPreview.
 
 ## Prepare a Windows installer for testing
 
@@ -29,6 +29,12 @@ pwsh -NoProfile -File ./Package-CyberDeck.ps1 -PortableDirectory $portableDirect
 The script builds a per-user MSI with a CyberDeck Start menu shortcut and writes a SHA-256 manifest. It checks the product name, version, installation scope, absence of custom actions and services, and all five payload hashes against the portable directory and ZIP. Matching hashes establish consistency across these local files. They do not authenticate a publisher.
 
 This unsigned installer is for disposable Windows VM testing only. Snapshot the guest first. Test install, launching, repair, upgrade and uninstall, then revert the guest. The packaging script never installs the MSI.
+
+## Recovering a transfer
+
+A file at an unfinished destination may have changed since the interruption. Review any new conflict prompt before choosing Replace. Keep Both preserves the existing file. Cancel at this prompt leaves the recovery journal available. When no prompt handler is present the engine chooses Keep Both. Restarting a large unfinished transfer may require enough space to copy that file again.
+
+For moves handled by the native copy engine, the destination must pass a byte comparison before the source is removed. This adds read traffic to cross-volume moves. Direct renames on one volume keep their existing behavior. Keep backups and avoid external edits during a transfer. Full installer and system integration testing remain open.
 
 ## Navigate
 
