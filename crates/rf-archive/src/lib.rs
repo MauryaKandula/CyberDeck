@@ -2435,6 +2435,59 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn archive_collision_preserves_unrelated_part_and_includes_it_when_selected() {
+        let dir = tmp("part-owner");
+        let part = dir.join("data.zip.part");
+        let item = dir.join("notes.txt");
+        fs::write(&part, b"unfinished download").unwrap();
+        fs::write(&item, b"notes").unwrap();
+        let zip = dir.join("data.zip");
+        let stats = compress(&[item, part.clone()], &zip, Format::Zip, 0, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read(&part).unwrap(), b"unfinished download");
+        assert_eq!(stats.files, 2);
+        let output = dir.join("out");
+        extract(&zip, &output, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read(output.join("data.zip.part")).unwrap(), b"unfinished download");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_collision_keeps_a_zip_that_arrives_while_writing() {
+        let dir = tmp("late-zip");
+        let src = dir.join("original.txt");
+        let zip = dir.join("result.zip");
+        fs::write(&src, b"source data").unwrap();
+        let late = || {
+            if !zip.exists() { fs::write(&zip, b"another program").unwrap(); }
+            false
+        };
+        let result = compress(std::slice::from_ref(&src), &zip, Format::Zip, 0, &mut |_| {}, &late);
+        assert_eq!(fs::read(&zip).unwrap(), b"another program");
+        assert!(result.is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"source data");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_collision_preserves_split_download_and_conversion_output() {
+        let dir = tmp("split-owner");
+        let src = dir.join("original.txt");
+        fs::write(&src, b"some content").unwrap();
+        let other = dir.join("result.zip.001.part");
+        fs::write(&other, b"existing download").unwrap();
+        let opts = CompressOptions { volume_size: Some(100_000), ..Default::default() };
+        let stats = compress_with(&[src], &dir.join("result.zip"), Format::Zip, 0, &opts, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"existing download");
+        let part = stats.path.with_extension("tar.part");
+        fs::write(&part, b"other output").unwrap();
+        let made = convert(&stats.path, Format::Tar, 0, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read(&part).unwrap(), b"other output");
+        assert_eq!(list(&made).unwrap().len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn ent(path: &str, is_dir: bool) -> ArchiveEntry {
         ArchiveEntry { path: path.into(), size: 1, packed: 0, is_dir, modified_ms: 0, encrypted: false }
     }

@@ -883,6 +883,18 @@ mod tests {
         format!("{:#}", r.unwrap_err())
     }
 
+    #[test]
+    fn archive_collision_edit_keeps_the_neighboring_download() {
+        let (out, arch) = build(Some(Format::Zip), "edit.zip", None);
+        let other = part_path(&arch);
+        fs::write(&other, b"still downloading").unwrap();
+        let o = opts(None);
+        run_rename(&arch, "proje/a.txt", "renamed.txt", &o).unwrap();
+        assert_eq!(fs::read(other).unwrap(), b"still downloading");
+        assert!(names(&arch, &o).contains(&"proje/renamed.txt".to_owned()));
+        fs::remove_dir_all(out).unwrap();
+    }
+
     fn check_format(format: Option<Format>, name: &str) {
         let (out, arch) = build(format, name, None);
         let o = opts(None);
