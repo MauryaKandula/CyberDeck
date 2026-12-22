@@ -2259,6 +2259,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // A journal without a completion record cannot establish who owns a file
+    // that now occupies a previously free destination.
+    fn interrupted_move(label: &str, completed: bool) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let root = base(label);
+        let src = root.join("station.txt");
+        let dir = root.join("destination");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dst = dir.join("station.txt");
+        std::fs::write(&src, b"east").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let sources = std::slice::from_ref(&src);
+        let p = plan(sources, &dir, false);
+        assert_eq!(p.jobs.len(), 1);
+        let jr = journal_start(Transfer::Move, false, Verify::Off, sources, &dir, &p).unwrap();
+        if completed {
+            std::fs::copy(&src, &dst).unwrap();
+            jr.done(0);
+            jr.sync();
+        }
+        std::fs::write(&dst, b"west").unwrap();
+        let mtime = std::fs::metadata(&src).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&dst).unwrap().set_modified(mtime).unwrap();
+        assert!(same_meta(&src, &dst));
+        (root, jr.path.clone(), src, dst)
+    }
+
+    #[test]
+    fn recovery_cancel_keeps_new_destination_source_and_journal() {
+        let (root, journal, src, dst) = interrupted_move("recovery-cancel", false);
+        let mut t = tracker();
+        t.ask = Some(Box::new(|list| {
+            assert_eq!(list.len(), 1);
+            None
+        }));
+        assert!(!resume(&journal, Arc::new(t)).unwrap());
+        assert_eq!(std::fs::read(&src).unwrap(), b"east");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"west");
+        assert!(journal.exists());
+        discard(&journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_completed_move_retains_source_if_bytes_changed() {
+        let (root, journal, src, dst) = interrupted_move("recovery-bytes", true);
+        let result = resume(&journal, Arc::new(tracker()));
+        assert!(src.exists(), "metadata alone must never authorize removing the source");
+        assert_eq!(std::fs::read(&src).unwrap(), b"east");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"west");
+        assert!(result.is_err());
+        discard(&journal);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_keep_both_preserves_existing_file_and_moves_to_free_name() {
+        let (root, journal, src, dst) = interrupted_move("recovery-both", false);
+        assert!(resume(&journal, Arc::new(answering(Resolve::KeepBoth))).unwrap());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"west");
+        assert_eq!(std::fs::read(dst.with_file_name("station (2).txt")).unwrap(), b"east");
+        assert!(!src.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn resume_does_not_skip_unrecorded_replace_with_same_meta() {
         let base = base("fastcopy-resume-replace");
