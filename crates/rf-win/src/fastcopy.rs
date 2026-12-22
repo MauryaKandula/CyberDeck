@@ -2165,6 +2165,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    fn move_with_writer(at_source: bool) {
+        use std::fs;
+        use std::io::Write;
+        let dir = base(if at_source { "writing-src" } else { "writing-dst" });
+        let (a, b) = (dir.join("src"), dir.join("dst"));
+        fs::write(&a, b"base").unwrap();
+        fs::copy(&a, &b).unwrap();
+        // This handle allows deletion, but its owner hasn't finished writing.
+        let mut writer = fs::OpenOptions::new().append(true).open(if at_source { &a } else { &b }).unwrap();
+        let out = Outcome { copied: vec![(a.clone(), b.clone())], ..Outcome::default() };
+        let result = finish(Transfer::Move, std::slice::from_ref(&a), &dir, &Arc::new(tracker()), out);
+        writer.write_all(b"+edit").unwrap();
+        drop(writer);
+        assert!(a.exists(), "source lost while a writer was active");
+        assert!(result.unwrap_err().to_string().contains(NOT_VERIFIED));
+        assert_eq!(fs::read(if at_source { &a } else { &b }).unwrap(), b"base+edit");
+        assert_eq!(fs::read(if at_source { &b } else { &a }).unwrap(), b"base");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn move_retains_source_with_active_source_writer() {
+        move_with_writer(true);
+    }
+
+    #[test]
+    fn move_retains_source_with_active_destination_writer() {
+        move_with_writer(false);
+    }
+
     #[test]
     fn verify_catches_a_changed_copy() {
         let base = base("verify");
