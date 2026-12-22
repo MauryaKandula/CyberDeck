@@ -34,7 +34,9 @@ This unsigned installer is for disposable Windows VM testing only. Snapshot the 
 
 A file at an unfinished destination may have changed since the interruption. Review any new conflict prompt before choosing Replace. Keep Both preserves the existing file. Cancel at this prompt leaves the recovery journal available. When no prompt handler is present the engine chooses Keep Both. Restarting a large unfinished transfer may require enough space to copy that file again.
 
-For moves handled by the native copy engine, the destination must pass a byte comparison before the source is removed. This adds read traffic to cross-volume moves. Direct renames on one volume keep their existing behavior. Keep backups and avoid external edits during a transfer. Full installer and system integration testing remain open.
+For native copy-based moves, CyberDeck opens both files against concurrent writes and compares their contents. It removes each matching source through the handle it checked. This adds read traffic to cross-volume moves. Direct renames on one volume keep their existing behavior.
+
+Close editors before moving files. If another program has either file open for writing during verification, the source stays in place and the copy may also remain. Compare both before retrying. Cancellation can leave a partially moved batch because verified files finish individually. Keep backups. Full installer and system integration testing remain open.
 
 ## Navigate
 

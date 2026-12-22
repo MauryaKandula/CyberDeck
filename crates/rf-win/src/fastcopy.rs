@@ -14,8 +14,8 @@
 //! * Crash-safe: the planned job list goes to a journal (synced to disk) before the first byte
 //!   is copied, and finished files are recorded as they complete. If the app dies mid-copy,
 //!   [`interrupted`] finds the job on the next start and [`resume`] carries it on with the same
-//!   decisions (conflicts aren't asked again); every file the journal or the destination says
-//!   is done is re-checked against its source before it's skipped.
+//!   planned names. Unfinished conflicts require a fresh decision and recorded copies
+//!   are checked again before a move can remove its source.
 //!
 //! Left to the shell engine, so behavior stays Explorer's where it matters: items containing
 //! links / junctions, a folder into itself, paths that aren't plain file system paths, and
@@ -1008,14 +1008,13 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
     // Matching length and timestamps do not establish that it is safe to
     // remove the source. Same-volume renames have no copied pairs to read.
     let mode = if kind == Transfer::Move { Verify::Full } else { tracker.verify_mode() };
-    let bad = check(&out.copied, mode, tracker);
+    let bad = check(&out.copied, mode, tracker, kind);
     if tracker.cancel.load(Ordering::Relaxed) {
         return Ok(false);
     }
     if kind == Transfer::Move {
-        // only sources whose copy checked out go; skipped and failed ones stay
-        let bad_set: HashSet<&PathBuf> = bad.iter().collect();
-        let files: Vec<PathBuf> = out.copied.iter().filter(|(s, _)| !bad_set.contains(s)).map(|(s, _)| s.clone()).collect();
+        // Each verified file was removed via its still-open handle. Never
+        // reopen a previously verified path to delete whatever occupies it now.
         // folders emptied by the move: merged ones, and whole ones copied across volumes
         let mut dirs: Vec<PathBuf> = out.src_dirs.clone();
         for (s, _) in &out.undo {
@@ -1025,7 +1024,7 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
         }
         dirs.sort_by_key(|d| d.components().count());
         dirs.dedup();
-        if !crate::fastdelete::remove_verified(&files, &dirs) {
+        if !dirs.is_empty() && !crate::fastdelete::remove_verified(&[], &dirs) {
             log::info!("fastcopy: some sources stay (skipped, failed or changed meanwhile)");
         }
     }
@@ -1393,8 +1392,9 @@ fn walk_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Sources whose copy doesn't match.
-fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<PathBuf> {
+/// For moves, commit each file under the same handles that verified it.
+/// At most two handles per worker, even for trees with millions of entries.
+fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker, kind: Transfer) -> Vec<PathBuf> {
     if mode == Verify::Off || pairs.is_empty() {
         return Vec::new();
     }
@@ -1416,7 +1416,10 @@ fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<P
                     let Some((a, b)) = pairs.get(i) else { return };
                     let same = match mode {
                         Verify::Quick => same_meta(a, b),
-                        _ => same_meta(a, b) && same_bytes(a, b).unwrap_or(false),
+                        _ => verify_bytes(a, b, kind, tracker).unwrap_or_else(|e| {
+                            log::warn!("fastcopy: could not verify or finish {} ({e})", a.display());
+                            false
+                        }),
                     };
                     if !same {
                         log::warn!("fastcopy: {} does not match {}", b.display(), a.display());
@@ -1435,6 +1438,10 @@ fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<P
 /// Same size and modification time (CopyFile2 keeps it; 2 s of slack for FAT/exFAT sticks).
 fn same_meta(a: &Path, b: &Path) -> bool {
     let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    matching_meta(&ma, &mb)
+}
+
+fn matching_meta(ma: &std::fs::Metadata, mb: &std::fs::Metadata) -> bool {
     if ma.len() != mb.len() {
         return false;
     }
@@ -1466,8 +1473,16 @@ fn same_readers(fa: &mut impl std::io::Read, fb: &mut impl std::io::Read, ba: &m
 
 /// Same bytes; the copy is read past the cache (what the disk holds, not what was just
 /// written to memory).
-fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+fn verify_bytes(a: &Path, b: &Path, kind: Transfer, tracker: &Tracker) -> std::io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FileDispositionInfoEx,
+    };
     const CHUNK: usize = 1 << 20;
     const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
     const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
@@ -1477,17 +1492,60 @@ fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
             unsafe { std::alloc::dealloc(self.0, self.1) }
         }
     }
-    let mut fa = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN).open(a)?;
-    let mut fb = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(b)?;
+    let moving = kind == Transfer::Move;
+    let mut source = std::fs::OpenOptions::new();
+    let mut dest = std::fs::OpenOptions::new();
+    source.read(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+    dest.read(true).custom_flags(FILE_FLAG_NO_BUFFERING);
+    if moving {
+        // Deny concurrent writes, replacement and deletion at both ends.
+        // Existing writable handles cause a sharing violation, retaining the source.
+        source.access_mode(FILE_GENERIC_READ.0 | DELETE.0).share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT.0);
+        dest.share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let mut fa = source.open(a)?;
+    let mut fb = dest.open(b)?;
+    let (ma, mb) = (fa.metadata()?, fb.metadata()?);
+    if !matching_meta(&ma, &mb) || (moving && (is_reparse(&ma) || is_reparse(&mb) || !ma.is_file() || !mb.is_file())) {
+        return Ok(false);
+    }
     // unbuffered reads need a sector-aligned buffer
     let layout = std::alloc::Layout::from_size_align(CHUNK, 4096).expect("layout");
-    let buf = Aligned(unsafe { std::alloc::alloc(layout) }, layout);
+    let buf = Aligned(unsafe { std::alloc::alloc_zeroed(layout) }, layout);
     if buf.0.is_null() {
         return Ok(false);
     }
     let bb = unsafe { std::slice::from_raw_parts_mut(buf.0, CHUNK) };
     let mut ba = vec![0u8; CHUNK];
-    same_readers(&mut fa, &mut fb, &mut ba, bb)
+    if !same_readers(&mut fa, &mut fb, &mut ba, bb)? || tracker.cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    if moving {
+        // SAFETY: fa owns this handle until the call completes. The destination
+        // remains protected through the source close. No path-based fallback.
+        unsafe {
+            let handle = HANDLE(fa.as_raw_handle());
+            if ma.permissions().readonly() {
+                // Preserve read-only attributes on the copy and other hard links.
+                // Unsupported filesystems leave the source in place.
+                let info = FILE_DISPOSITION_INFO_EX {
+                    Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+                        FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+                    ),
+                };
+                SetFileInformationByHandle(handle, FileDispositionInfoEx,
+                    std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32)
+            } else {
+                let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+                SetFileInformationByHandle(handle, FileDispositionInfo,
+                    std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32)
+            }
+        }.map_err(std::io::Error::other)?;
+        drop(fa);
+    }
+    Ok(true)
 }
 
 /// `inner` is `outer` or inside it, comparing like Windows does (case-insensitive, either
@@ -2196,6 +2254,57 @@ mod tests {
     }
 
     #[test]
+    fn move_readonly_preserves_copy_attributes() {
+        use std::fs;
+        let dir = base("readonly-move");
+        let (a, b) = (dir.join("src"), dir.join("dst"));
+        fs::write(&a, b"archive").unwrap();
+        let mut attr = fs::metadata(&a).unwrap().permissions();
+        attr.set_readonly(true);
+        fs::set_permissions(&a, attr).unwrap();
+        fs::copy(&a, &b).unwrap();
+        assert!(verify_bytes(&a, &b, Transfer::Move, &tracker()).unwrap());
+        assert!(!a.try_exists().unwrap());
+        assert_eq!(fs::read(&b).unwrap(), b"archive");
+        assert!(fs::metadata(&b).unwrap().permissions().readonly());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_verification_does_not_commit_the_file() {
+        use std::fs;
+        let dir = base("cancel-verification");
+        let (a, b) = (dir.join("src"), dir.join("dst"));
+        fs::write(&a, b"file").unwrap();
+        fs::copy(&a, &b).unwrap();
+        let t = tracker();
+        t.cancel.store(true, Ordering::Relaxed);
+        assert!(!verify_bytes(&a, &b, Transfer::Move, &t).unwrap());
+        assert_eq!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn move_never_deletes_a_new_file_at_the_verified_source_path() {
+        use std::fs;
+        let dir = base("move-reuse");
+        let (a, b) = (dir.join("src"), dir.join("dst"));
+        fs::write(&a, b"original").unwrap();
+        fs::copy(&a, &b).unwrap();
+        let old = a.clone();
+        let t = Tracker::new(Box::new(move |_, _, label| {
+            if label.is_none() {
+                fs::write(&old, b"new work").unwrap();
+            }
+        }), Arc::new(AtomicBool::new(false)));
+        let out = Outcome { copied: vec![(a.clone(), b.clone())], ..Outcome::default() };
+        assert!(finish(Transfer::Move, std::slice::from_ref(&a), &dir, &Arc::new(t), out).unwrap());
+        assert_eq!(fs::read(a).unwrap(), b"new work");
+        assert_eq!(fs::read(b).unwrap(), b"original");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn verify_catches_a_changed_copy() {
         let base = base("verify");
         let (src, dst) = (base.join("kaynak"), base.join("hedef"));
@@ -2205,7 +2314,7 @@ mod tests {
         t.set_verify(Verify::Full);
         assert!(transfer(Transfer::Copy, &[src.clone()], &dst, Arc::new(t)).unwrap(), "a clean copy verifies");
         let pairs = vec![(src.join("a/b/büyük.bin"), dst.join("kaynak/a/b/büyük.bin"))];
-        assert!(check(&pairs, Verify::Full, &tracker()).is_empty());
+        assert!(check(&pairs, Verify::Full, &tracker(), Transfer::Copy).is_empty());
         // flip one byte in the middle, keep size and time
         let f = dst.join("kaynak/a/b/büyük.bin");
         let time = std::fs::metadata(&f).unwrap().modified().unwrap();
@@ -2213,8 +2322,8 @@ mod tests {
         bytes[1_500_000] ^= 0xFF;
         std::fs::write(&f, &bytes).unwrap();
         std::fs::File::options().write(true).open(&f).unwrap().set_modified(time).unwrap();
-        assert!(check(&pairs, Verify::Quick, &tracker()).is_empty(), "size and time still match");
-        assert_eq!(check(&pairs, Verify::Full, &tracker()), vec![src.join("a/b/büyük.bin")]);
+        assert!(check(&pairs, Verify::Quick, &tracker(), Transfer::Copy).is_empty(), "size and time still match");
+        assert_eq!(check(&pairs, Verify::Full, &tracker(), Transfer::Copy), vec![src.join("a/b/büyük.bin")]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
